@@ -1323,17 +1323,20 @@ describe("getSessionInfo", () => {
 
   it("reads a rollout's working directory once, however many lookups run at the same time or later", async () => {
     mockReaddir.mockResolvedValue(["rollout-a.jsonl", "rollout-b.jsonl"]);
-    mockOpen.mockImplementation(() =>
-      Promise.resolve(makeFakeFileHandle(jsonl({ type: "session_meta", cwd: "/other/workspace" }))),
-    );
+    mockOpen.mockImplementation((path: string) => {
+      const cwd = path.endsWith("rollout-b.jsonl") ? "/workspace/b" : "/other/workspace";
+      return Promise.resolve(makeFakeFileHandle(jsonl({ type: "session_meta", cwd })));
+    });
+    setupMockStream(jsonl({ type: "turn_context", payload: { model: "gpt-5.4" } }));
 
     await Promise.all(
       ["/workspace/1", "/workspace/2", "/workspace/3"].map((workspacePath) =>
         agent.getSessionInfo(makeSession({ workspacePath })),
       ),
     );
-    await agent.getSessionInfo(makeSession({ workspacePath: "/workspace/4" }));
+    const found = await agent.getSessionInfo(makeSession({ workspacePath: "/workspace/b" }));
 
+    expect(found?.agentSessionId).toBe("rollout-b");
     expect(mockOpen).toHaveBeenCalledTimes(2);
   });
 
@@ -1349,14 +1352,18 @@ describe("getSessionInfo", () => {
     expect(mockReaddir).toHaveBeenCalledTimes(2);
   });
 
-  it("finds a rollout whose session_meta wasn't written yet at the first lookup", async () => {
+  it.each([
+    ["its session_meta isn't written yet", () => setupMockOpen("")],
+    ["it can't be opened", () => mockOpen.mockRejectedValueOnce(new Error("EMFILE"))],
+  ])("finds a rollout later when at the first lookup %s", async (_, firstLookup) => {
     vi.useFakeTimers();
     try {
       const content = jsonl({ type: "session_meta", cwd: "/workspace/test", model: "gpt-5.4" });
       mockReaddir.mockResolvedValue(["rollout-new.jsonl"]);
-      mockStat.mockResolvedValue({ mtimeMs: 1000, size: 10 });
-      setupMockOpen("");
-      expect(await agent.getSessionInfo(makeSession({ workspacePath: "/workspace/test" }))).toBeNull();
+      firstLookup();
+      expect(
+        await agent.getSessionInfo(makeSession({ workspacePath: "/workspace/test" })),
+      ).toBeNull();
 
       vi.advanceTimersByTime(31_000);
       setupMockOpen(content);
@@ -1749,20 +1756,21 @@ describe("getRestoreCommand", () => {
   }
 
   it("finds a rollout by its new directory after a storage migration has replaced the file", async () => {
+    if (!agent.getRestoreCommand) throw new Error("the plugin can't restore a session");
     vi.useFakeTimers();
     try {
       const at = (cwd: string) => jsonl({ type: "session_meta", payload: { id: "thread-m", cwd } });
       const moved = makeSession({ workspacePath: "/new/workspace" });
       mockReaddir.mockResolvedValue(["rollout-thread-m.jsonl"]);
       setupMockOpen(at("/old/workspace"));
-      expect(await agent.getRestoreCommand!(moved, makeProjectConfig())).toBeNull();
+      expect(await agent.getRestoreCommand(moved, makeProjectConfig())).toBeNull();
 
       vi.advanceTimersByTime(31_000);
       mockStat.mockResolvedValue({ mtimeMs: 1000, size: 1, ino: 2 });
       setupMockOpen(at("/new/workspace"));
       setupMockStream(at("/new/workspace"));
 
-      expect(await agent.getRestoreCommand!(moved, makeProjectConfig())).toContain("thread-m");
+      expect(await agent.getRestoreCommand(moved, makeProjectConfig())).toContain("thread-m");
     } finally {
       vi.useRealTimers();
     }
