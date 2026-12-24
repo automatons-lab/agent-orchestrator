@@ -234,26 +234,38 @@ function toComparablePath(p: string): string {
  * Working directories by rollout path. Each session without a persisted thread
  * id looks through every rollout there is, so reading them anew each time costs
  * thousands of files a refresh, and refreshes then start faster than they end.
+ * The inode tells a rollout that Codex appends to from one that the storage
+ * migration has replaced with another cwd.
  */
-const rolloutCwds = new Map<string, Promise<string[]>>();
+const rolloutCwds = new Map<string, { ino: number; cwds: Promise<string[]> }>();
 
-function getRolloutCwds(filePath: string): Promise<string[]> {
+async function getRolloutCwds(filePath: string): Promise<string[]> {
+  let ino: number;
+  try {
+    ({ ino } = await stat(filePath));
+  } catch {
+    return [];
+  }
+
   const known = rolloutCwds.get(filePath);
-  if (known) return known;
+  if (known && known.ino === ino) return known.cwds;
 
-  const reading = readRolloutCwds(filePath).then(
-    ({ cwds, complete }) => {
+  const forget = () => {
+    if (rolloutCwds.get(filePath)?.cwds === cwds) rolloutCwds.delete(filePath);
+  };
+  const cwds = readRolloutCwds(filePath).then(
+    (read) => {
       // Codex may not have written session_meta yet: look again next time.
-      if (cwds.length === 0 && !complete) rolloutCwds.delete(filePath);
-      return cwds;
+      if (read.cwds.length === 0 && !read.complete) forget();
+      return read.cwds;
     },
     () => {
-      rolloutCwds.delete(filePath);
+      forget();
       return [];
     },
   );
-  rolloutCwds.set(filePath, reading);
-  return reading;
+  rolloutCwds.set(filePath, { ino, cwds });
+  return cwds;
 }
 
 async function readRolloutCwds(filePath: string): Promise<{ cwds: string[]; complete: boolean }> {

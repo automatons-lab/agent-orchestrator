@@ -250,6 +250,7 @@ beforeEach(() => {
   // Default: open() returns a handle with empty content (no session_meta match).
   // Session tests call setupMockOpen(content) to override.
   mockOpen.mockResolvedValue(makeFakeFileHandle(""));
+  mockStat.mockResolvedValue({ mtimeMs: 1000, size: 1, ino: 1 });
   // Default: lstat rejects (no subdirectories). Session tests override as needed.
   mockLstat.mockRejectedValue(new Error("ENOENT"));
   // Default: createReadStream returns an empty stream. Session tests call
@@ -1379,12 +1380,29 @@ describe("getSessionInfo", () => {
     expect((await agent.getSessionInfo(session))?.summary).toBe("Codex session (first)");
     expect(mockCreateReadStream).toHaveBeenCalledTimes(1);
 
-    mockStat.mockResolvedValue({ mtimeMs: 1000, size: 20 });
-    mockCreateReadStream.mockImplementation(() =>
-      makeContentStream(jsonl({ type: "turn_context", payload: { model: "second" } })),
-    );
-    expect((await agent.getSessionInfo(session))?.summary).toBe("Codex session (second)");
-    expect(mockCreateReadStream).toHaveBeenCalledTimes(2);
+    for (const [model, file] of [
+      ["longer", { mtimeMs: 1000, size: 20 }],
+      ["rewritten", { mtimeMs: 2000, size: 20 }],
+    ] as const) {
+      mockStat.mockResolvedValue(file);
+      mockCreateReadStream.mockImplementation(() =>
+        makeContentStream(jsonl({ type: "turn_context", payload: { model } })),
+      );
+      expect((await agent.getSessionInfo(session))?.summary).toBe(`Codex session (${model})`);
+    }
+    expect(mockCreateReadStream).toHaveBeenCalledTimes(3);
+  });
+
+  it("reads an unchanged rollout again after a failed read", async () => {
+    const session = makeSession({ metadata: { codexThreadId: "thread-x" } });
+    mockReaddir.mockResolvedValue(["rollout-thread-x.jsonl"]);
+    mockCreateReadStream.mockImplementationOnce(() => {
+      throw new Error("EMFILE");
+    });
+    expect(await agent.getSessionInfo(session)).toBeNull();
+
+    setupMockStream(jsonl({ type: "turn_context", payload: { model: "gpt-5.4" } }));
+    expect((await agent.getSessionInfo(session))?.summary).toBe("Codex session (gpt-5.4)");
   });
 
   it("returns session info with cost and model when matching session found", async () => {
@@ -1729,6 +1747,26 @@ describe("getRestoreCommand", () => {
       ...overrides,
     };
   }
+
+  it("finds a rollout by its new directory after a storage migration has replaced the file", async () => {
+    vi.useFakeTimers();
+    try {
+      const at = (cwd: string) => jsonl({ type: "session_meta", payload: { id: "thread-m", cwd } });
+      const moved = makeSession({ workspacePath: "/new/workspace" });
+      mockReaddir.mockResolvedValue(["rollout-thread-m.jsonl"]);
+      setupMockOpen(at("/old/workspace"));
+      expect(await agent.getRestoreCommand!(moved, makeProjectConfig())).toBeNull();
+
+      vi.advanceTimersByTime(31_000);
+      mockStat.mockResolvedValue({ mtimeMs: 1000, size: 1, ino: 2 });
+      setupMockOpen(at("/new/workspace"));
+      setupMockStream(at("/new/workspace"));
+
+      expect(await agent.getRestoreCommand!(moved, makeProjectConfig())).toContain("thread-m");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("returns null when workspacePath is null", async () => {
     const session = makeSession({ workspacePath: null });
