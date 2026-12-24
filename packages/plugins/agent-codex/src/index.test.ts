@@ -221,7 +221,7 @@ function makeFakeFileHandle(content: string) {
 
 /**
  * Set up mockOpen so that any `open(path, "r")` call returns a fake handle
- * reading `content`. This is used by sessionFileMatchesCwd.
+ * reading `content`. This is used by readRolloutCwds.
  */
 function setupMockOpen(content: string) {
   mockOpen.mockResolvedValue(makeFakeFileHandle(content));
@@ -1318,6 +1318,73 @@ describe("getSessionInfo", () => {
     expect(result).not.toBeNull();
     expect(result!.summary).toBe("Codex session (gpt-5.4)");
     expect(mockOpen).toHaveBeenCalled();
+  });
+
+  it("reads a rollout's working directory once, however many lookups run at the same time or later", async () => {
+    mockReaddir.mockResolvedValue(["rollout-a.jsonl", "rollout-b.jsonl"]);
+    mockOpen.mockImplementation(() =>
+      Promise.resolve(makeFakeFileHandle(jsonl({ type: "session_meta", cwd: "/other/workspace" }))),
+    );
+
+    await Promise.all(
+      ["/workspace/1", "/workspace/2", "/workspace/3"].map((workspacePath) =>
+        agent.getSessionInfo(makeSession({ workspacePath })),
+      ),
+    );
+    await agent.getSessionInfo(makeSession({ workspacePath: "/workspace/4" }));
+
+    expect(mockOpen).toHaveBeenCalledTimes(2);
+  });
+
+  it("lists the rollouts once for lookups that run at the same time, and anew for a later one", async () => {
+    mockReaddir.mockResolvedValue([]);
+    const lookUp = (id: string) =>
+      agent.getSessionInfo(makeSession({ metadata: { codexThreadId: id }, workspacePath: null }));
+
+    await Promise.all([lookUp("thread-1"), lookUp("thread-2"), lookUp("thread-3")]);
+    expect(mockReaddir).toHaveBeenCalledTimes(1);
+
+    await lookUp("thread-4");
+    expect(mockReaddir).toHaveBeenCalledTimes(2);
+  });
+
+  it("finds a rollout whose session_meta wasn't written yet at the first lookup", async () => {
+    vi.useFakeTimers();
+    try {
+      const content = jsonl({ type: "session_meta", cwd: "/workspace/test", model: "gpt-5.4" });
+      mockReaddir.mockResolvedValue(["rollout-new.jsonl"]);
+      mockStat.mockResolvedValue({ mtimeMs: 1000, size: 10 });
+      setupMockOpen("");
+      expect(await agent.getSessionInfo(makeSession({ workspacePath: "/workspace/test" }))).toBeNull();
+
+      vi.advanceTimersByTime(31_000);
+      setupMockOpen(content);
+      setupMockStream(content);
+      const info = await agent.getSessionInfo(makeSession({ workspacePath: "/workspace/test" }));
+
+      expect(info?.summary).toBe("Codex session (gpt-5.4)");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reads a whole rollout again only after it has changed", async () => {
+    const session = makeSession({ metadata: { codexThreadId: "thread-x" } });
+    mockReaddir.mockResolvedValue(["rollout-thread-x.jsonl"]);
+    mockStat.mockResolvedValue({ mtimeMs: 1000, size: 10 });
+    mockCreateReadStream.mockImplementation(() =>
+      makeContentStream(jsonl({ type: "turn_context", payload: { model: "first" } })),
+    );
+    await Promise.all([agent.getSessionInfo(session), agent.getSessionInfo(session)]);
+    expect((await agent.getSessionInfo(session))?.summary).toBe("Codex session (first)");
+    expect(mockCreateReadStream).toHaveBeenCalledTimes(1);
+
+    mockStat.mockResolvedValue({ mtimeMs: 1000, size: 20 });
+    mockCreateReadStream.mockImplementation(() =>
+      makeContentStream(jsonl({ type: "turn_context", payload: { model: "second" } })),
+    );
+    expect((await agent.getSessionInfo(session))?.summary).toBe("Codex session (second)");
+    expect(mockCreateReadStream).toHaveBeenCalledTimes(2);
   });
 
   it("returns session info with cost and model when matching session found", async () => {
