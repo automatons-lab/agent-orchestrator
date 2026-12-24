@@ -171,6 +171,16 @@ async function collectJsonlFiles(dir: string, depth = 0): Promise<string[]> {
   return results;
 }
 
+let rolloutListing: Promise<string[]> | null = null;
+
+/** Lookups that run at the same time share one walk; a later one walks again, so it sees new rollouts. */
+function listRollouts(): Promise<string[]> {
+  rolloutListing ??= collectJsonlFiles(CODEX_SESSIONS_DIR).finally(() => {
+    rolloutListing = null;
+  });
+  return rolloutListing;
+}
+
 async function readJsonlPrefixLines(filePath: string, maxLines: number): Promise<string[]> {
   const handle = await open(filePath, "r");
   const lines: string[] = [];
@@ -221,36 +231,61 @@ function toComparablePath(p: string): string {
 }
 
 /**
- * Check if the first few complete JSONL records of a session file contain a
- * session_meta entry matching the given workspace path. This avoids parsing a
- * truncated session_meta line when Codex embeds large base_instructions.
+ * Working directories by rollout path. Each session without a persisted thread
+ * id looks through every rollout there is, so reading them anew each time costs
+ * thousands of files a refresh, and refreshes then start faster than they end.
+ * The inode tells a rollout that Codex appends to from one that the storage
+ * migration has replaced with another cwd.
  */
-async function sessionFileMatchesCwd(filePath: string, workspacePath: string): Promise<boolean> {
-  const wantedCwd = toComparablePath(workspacePath);
+const rolloutCwds = new Map<string, { ino: number; cwds: Promise<string[]> }>();
+
+async function getRolloutCwds(filePath: string): Promise<string[]> {
+  let ino: number;
   try {
-    const lines = await readJsonlPrefixLines(filePath, SESSION_MATCH_SCAN_LINE_LIMIT);
-    for (const line of lines) {
-      try {
-        const parsed: unknown = JSON.parse(line);
-        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-          const entry = parsed as CodexJsonlLine;
-          const payload = getCodexPayload(entry);
-          if (
-            entry.type === "session_meta" &&
-            typeof payload.cwd === "string" &&
-            toComparablePath(payload.cwd) === wantedCwd
-          ) {
-            return true;
-          }
-        }
-      } catch {
-        // Skip malformed lines
-      }
-    }
+    ({ ino } = await stat(filePath));
   } catch {
-    // Unreadable file
+    return [];
   }
-  return false;
+
+  const known = rolloutCwds.get(filePath);
+  if (known && known.ino === ino) return known.cwds;
+
+  const forget = () => {
+    if (rolloutCwds.get(filePath)?.cwds === cwds) rolloutCwds.delete(filePath);
+  };
+  const cwds = readRolloutCwds(filePath).then(
+    (read) => {
+      // Codex may not have written session_meta yet: look again next time.
+      if (read.cwds.length === 0 && !read.complete) forget();
+      return read.cwds;
+    },
+    () => {
+      forget();
+      return [];
+    },
+  );
+  rolloutCwds.set(filePath, { ino, cwds });
+  return cwds;
+}
+
+async function readRolloutCwds(filePath: string): Promise<{ cwds: string[]; complete: boolean }> {
+  const lines = await readJsonlPrefixLines(filePath, SESSION_MATCH_SCAN_LINE_LIMIT);
+  const cwds: string[] = [];
+  for (const line of lines) {
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        const entry = parsed as CodexJsonlLine;
+        const payload = getCodexPayload(entry);
+        if (entry.type === "session_meta" && typeof payload.cwd === "string") {
+          cwds.push(toComparablePath(payload.cwd));
+        }
+      }
+    } catch {
+      // Skip malformed lines
+    }
+  }
+  return { cwds, complete: lines.length >= SESSION_MATCH_SCAN_LINE_LIMIT };
 }
 
 /**
@@ -262,14 +297,14 @@ async function findCodexSessionFile(
   workspacePath: string,
   jsonlFiles?: string[],
 ): Promise<string | null> {
-  jsonlFiles ??= await collectJsonlFiles(CODEX_SESSIONS_DIR);
+  jsonlFiles ??= await listRollouts();
   if (jsonlFiles.length === 0) return null;
 
   let bestMatch: { path: string; mtime: number } | null = null;
 
+  const wantedCwd = toComparablePath(workspacePath);
   for (const filePath of jsonlFiles) {
-    const matches = await sessionFileMatchesCwd(filePath, workspacePath);
-    if (matches) {
+    if ((await getRolloutCwds(filePath)).includes(wantedCwd)) {
       try {
         const s = await stat(filePath);
         if (!bestMatch || s.mtimeMs > bestMatch.mtime) {
@@ -293,7 +328,7 @@ async function findCodexSessionFileByThreadId(
   threadId: string,
   jsonlFiles?: string[],
 ): Promise<string | null> {
-  jsonlFiles ??= await collectJsonlFiles(CODEX_SESSIONS_DIR);
+  jsonlFiles ??= await listRollouts();
   const matches = jsonlFiles.filter((filePath) =>
     basename(filePath).endsWith(`-${threadId}.jsonl`),
   );
@@ -325,6 +360,29 @@ interface CodexSessionData {
   outputTokens: number;
   cachedTokens: number;
   reasoningTokens: number;
+}
+
+const rolloutData = new Map<
+  string,
+  { mtimeMs: number; size: number; data: Promise<CodexSessionData | null> }
+>();
+
+async function getCodexSessionData(filePath: string): Promise<CodexSessionData | null> {
+  let file: { mtimeMs: number; size: number };
+  try {
+    file = await stat(filePath);
+  } catch {
+    return streamCodexSessionData(filePath);
+  }
+
+  const known = rolloutData.get(filePath);
+  if (known && known.mtimeMs === file.mtimeMs && known.size === file.size) return known.data;
+
+  const data = streamCodexSessionData(filePath);
+  rolloutData.set(filePath, { mtimeMs: file.mtimeMs, size: file.size, data });
+  const result = await data;
+  if (!result && rolloutData.get(filePath)?.data === data) rolloutData.delete(filePath);
+  return result;
 }
 
 /**
@@ -609,7 +667,7 @@ async function getCachedSessionFile(
 async function findCodexSessionFileCached(session: Session): Promise<string | null> {
   let jsonlFiles: string[] | null = null;
   const getJsonlFiles = async (): Promise<string[]> => {
-    jsonlFiles ??= await collectJsonlFiles(CODEX_SESSIONS_DIR);
+    jsonlFiles ??= await listRollouts();
     return jsonlFiles;
   };
 
@@ -921,7 +979,7 @@ function createCodexAgent(): Agent {
 
       // Stream the file line-by-line to avoid loading potentially huge
       // rollout files (100 MB+) entirely into memory.
-      const data = await streamCodexSessionData(sessionFile);
+      const data = await getCodexSessionData(sessionFile);
       if (!data) return null;
 
       const agentSessionId = basename(sessionFile, ".jsonl");
@@ -966,7 +1024,7 @@ function createCodexAgent(): Agent {
 
         // Stream the file line-by-line to avoid loading potentially huge
         // rollout files (100 MB+) entirely into memory.
-        const data = await streamCodexSessionData(sessionFile);
+        const data = await getCodexSessionData(sessionFile);
         if (!data?.threadId) return null;
         threadId = data.threadId;
         model = data.model;
@@ -1033,9 +1091,11 @@ export function create(): Agent {
   return createCodexAgent();
 }
 
-/** @internal Clear the session file cache. Exported for testing only. */
+/** @internal Clear the session file caches. Exported for testing only. */
 export function _resetSessionFileCache(): void {
   sessionFileCache.clear();
+  rolloutCwds.clear();
+  rolloutData.clear();
 }
 
 export { CodexAppServerClient } from "./app-server-client.js";

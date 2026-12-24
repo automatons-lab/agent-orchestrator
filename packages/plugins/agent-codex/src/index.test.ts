@@ -97,7 +97,7 @@ vi.mock("@aoagents/ao-core", async (importOriginal) => {
 });
 
 import { Readable } from "node:stream";
-import { join as pathJoin } from "node:path";
+import { basename, join as pathJoin } from "node:path";
 import {
   create,
   manifest,
@@ -221,7 +221,7 @@ function makeFakeFileHandle(content: string) {
 
 /**
  * Set up mockOpen so that any `open(path, "r")` call returns a fake handle
- * reading `content`. This is used by sessionFileMatchesCwd.
+ * reading `content`. This is used by readRolloutCwds.
  */
 function setupMockOpen(content: string) {
   mockOpen.mockResolvedValue(makeFakeFileHandle(content));
@@ -250,6 +250,7 @@ beforeEach(() => {
   // Default: open() returns a handle with empty content (no session_meta match).
   // Session tests call setupMockOpen(content) to override.
   mockOpen.mockResolvedValue(makeFakeFileHandle(""));
+  mockStat.mockResolvedValue({ mtimeMs: 1000, size: 1, ino: 1 });
   // Default: lstat rejects (no subdirectories). Session tests override as needed.
   mockLstat.mockRejectedValue(new Error("ENOENT"));
   // Default: createReadStream returns an empty stream. Session tests call
@@ -1320,6 +1321,113 @@ describe("getSessionInfo", () => {
     expect(mockOpen).toHaveBeenCalled();
   });
 
+  it("reads a rollout's working directory once, however many lookups run at the same time or later", async () => {
+    const rollouts: Record<string, string> = {
+      "rollout-a.jsonl": jsonl({ type: "session_meta", cwd: "/other/workspace" }),
+      "rollout-b.jsonl": jsonl({ type: "session_meta", cwd: "/workspace/b" }),
+      "rollout-without-cwd.jsonl": jsonl(...Array(10).fill({ type: "event_msg" })),
+    };
+    mockReaddir.mockResolvedValue(Object.keys(rollouts));
+    mockOpen.mockImplementation((path: string) =>
+      Promise.resolve(makeFakeFileHandle(rollouts[basename(path)] ?? "")),
+    );
+    setupMockStream(jsonl({ type: "turn_context", payload: { model: "gpt-5.4" } }));
+
+    await Promise.all(
+      ["/workspace/1", "/workspace/2", "/workspace/3"].map((workspacePath) =>
+        agent.getSessionInfo(makeSession({ workspacePath })),
+      ),
+    );
+    const found = await agent.getSessionInfo(makeSession({ workspacePath: "/workspace/b" }));
+
+    expect(found?.agentSessionId).toBe("rollout-b");
+    expect(mockOpen).toHaveBeenCalledTimes(3);
+  });
+
+  it("lists the rollouts once for lookups that run at the same time, and anew for a later one", async () => {
+    mockReaddir.mockResolvedValue([]);
+    const lookUp = (id: string) =>
+      agent.getSessionInfo(makeSession({ metadata: { codexThreadId: id }, workspacePath: null }));
+
+    await Promise.all([lookUp("thread-1"), lookUp("thread-2"), lookUp("thread-3")]);
+    expect(mockReaddir).toHaveBeenCalledTimes(1);
+
+    await lookUp("thread-4");
+    expect(mockReaddir).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["its session_meta isn't written yet", () => setupMockOpen("")],
+    ["it can't be opened", () => mockOpen.mockRejectedValueOnce(new Error("EMFILE"))],
+  ])("finds a rollout later when at the first lookup %s", async (_, firstLookup) => {
+    vi.useFakeTimers();
+    try {
+      const content = jsonl({ type: "session_meta", cwd: "/workspace/test", model: "gpt-5.4" });
+      mockReaddir.mockResolvedValue(["rollout-new.jsonl"]);
+      firstLookup();
+      expect(
+        await agent.getSessionInfo(makeSession({ workspacePath: "/workspace/test" })),
+      ).toBeNull();
+
+      vi.advanceTimersByTime(31_000);
+      setupMockOpen(content);
+      setupMockStream(content);
+      const info = await agent.getSessionInfo(makeSession({ workspacePath: "/workspace/test" }));
+
+      expect(info?.summary).toBe("Codex session (gpt-5.4)");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reads a whole rollout again only after it has changed", async () => {
+    const session = makeSession({ metadata: { codexThreadId: "thread-x" } });
+    mockReaddir.mockResolvedValue(["rollout-thread-x.jsonl"]);
+    mockStat.mockResolvedValue({ mtimeMs: 1000, size: 10 });
+    mockCreateReadStream.mockImplementation(() =>
+      makeContentStream(jsonl({ type: "turn_context", payload: { model: "first" } })),
+    );
+    await Promise.all([agent.getSessionInfo(session), agent.getSessionInfo(session)]);
+    expect((await agent.getSessionInfo(session))?.summary).toBe("Codex session (first)");
+    expect(mockCreateReadStream).toHaveBeenCalledTimes(1);
+
+    for (const [model, file] of [
+      ["longer", { mtimeMs: 1000, size: 20 }],
+      ["rewritten", { mtimeMs: 2000, size: 20 }],
+    ] as const) {
+      mockStat.mockResolvedValue(file);
+      mockCreateReadStream.mockImplementation(() =>
+        makeContentStream(jsonl({ type: "turn_context", payload: { model } })),
+      );
+      expect((await agent.getSessionInfo(session))?.summary).toBe(`Codex session (${model})`);
+    }
+    expect(mockCreateReadStream).toHaveBeenCalledTimes(3);
+  });
+
+  it("reads a rollout anew when it can't tell whether it has changed", async () => {
+    const session = makeSession({ metadata: { codexThreadId: "thread-x" } });
+    const model = (name: string) => jsonl({ type: "turn_context", payload: { model: name } });
+    mockReaddir.mockResolvedValue(["rollout-thread-x.jsonl"]);
+    setupMockStream(model("first"));
+    expect((await agent.getSessionInfo(session))?.summary).toBe("Codex session (first)");
+
+    mockStat.mockRejectedValueOnce(new Error("EIO"));
+    setupMockStream(model("second"));
+    expect((await agent.getSessionInfo(session))?.summary).toBe("Codex session (second)");
+  });
+
+  it("reads an unchanged rollout again after a failed read", async () => {
+    const session = makeSession({ metadata: { codexThreadId: "thread-x" } });
+    mockReaddir.mockResolvedValue(["rollout-thread-x.jsonl"]);
+    mockCreateReadStream.mockImplementationOnce(() => {
+      throw new Error("EMFILE");
+    });
+    expect(await agent.getSessionInfo(session)).toBeNull();
+
+    setupMockStream(jsonl({ type: "turn_context", payload: { model: "gpt-5.4" } }));
+    expect((await agent.getSessionInfo(session))?.summary).toBe("Codex session (gpt-5.4)");
+  });
+
   it("returns session info with cost and model when matching session found", async () => {
     const sessionContent = jsonl(
       { type: "session_meta", cwd: "/workspace/test", model: "o3-mini" },
@@ -1662,6 +1770,27 @@ describe("getRestoreCommand", () => {
       ...overrides,
     };
   }
+
+  it("finds a rollout by its new directory after a storage migration has replaced the file", async () => {
+    if (!agent.getRestoreCommand) throw new Error("the plugin can't restore a session");
+    vi.useFakeTimers();
+    try {
+      const at = (cwd: string) => jsonl({ type: "session_meta", payload: { id: "thread-m", cwd } });
+      const moved = makeSession({ workspacePath: "/new/workspace" });
+      mockReaddir.mockResolvedValue(["rollout-thread-m.jsonl"]);
+      setupMockOpen(at("/old/workspace"));
+      expect(await agent.getRestoreCommand(moved, makeProjectConfig())).toBeNull();
+
+      vi.advanceTimersByTime(31_000);
+      mockStat.mockResolvedValue({ mtimeMs: 1000, size: 1, ino: 2 });
+      setupMockOpen(at("/new/workspace"));
+      setupMockStream(at("/new/workspace"));
+
+      expect(await agent.getRestoreCommand(moved, makeProjectConfig())).toContain("thread-m");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("returns null when workspacePath is null", async () => {
     const session = makeSession({ workspacePath: null });
