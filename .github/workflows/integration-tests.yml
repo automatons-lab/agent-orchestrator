@@ -40,6 +40,11 @@ jobs:
       - name: Install Codex
         run: npm install -g @openai/codex
 
+      # Aider needs Python below 3.13. On a newer one pip silently takes a release from 2023, which doesn't build.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
       - name: Install Aider
         run: pip install aider-chat
 
