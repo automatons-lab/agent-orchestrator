@@ -97,7 +97,7 @@ vi.mock("@aoagents/ao-core", async (importOriginal) => {
 });
 
 import { Readable } from "node:stream";
-import { join as pathJoin } from "node:path";
+import { basename, join as pathJoin } from "node:path";
 import {
   create,
   manifest,
@@ -1322,11 +1322,15 @@ describe("getSessionInfo", () => {
   });
 
   it("reads a rollout's working directory once, however many lookups run at the same time or later", async () => {
-    mockReaddir.mockResolvedValue(["rollout-a.jsonl", "rollout-b.jsonl"]);
-    mockOpen.mockImplementation((path: string) => {
-      const cwd = path.endsWith("rollout-b.jsonl") ? "/workspace/b" : "/other/workspace";
-      return Promise.resolve(makeFakeFileHandle(jsonl({ type: "session_meta", cwd })));
-    });
+    const rollouts: Record<string, string> = {
+      "rollout-a.jsonl": jsonl({ type: "session_meta", cwd: "/other/workspace" }),
+      "rollout-b.jsonl": jsonl({ type: "session_meta", cwd: "/workspace/b" }),
+      "rollout-without-cwd.jsonl": jsonl(...Array(10).fill({ type: "event_msg" })),
+    };
+    mockReaddir.mockResolvedValue(Object.keys(rollouts));
+    mockOpen.mockImplementation((path: string) =>
+      Promise.resolve(makeFakeFileHandle(rollouts[basename(path)] ?? "")),
+    );
     setupMockStream(jsonl({ type: "turn_context", payload: { model: "gpt-5.4" } }));
 
     await Promise.all(
@@ -1337,7 +1341,7 @@ describe("getSessionInfo", () => {
     const found = await agent.getSessionInfo(makeSession({ workspacePath: "/workspace/b" }));
 
     expect(found?.agentSessionId).toBe("rollout-b");
-    expect(mockOpen).toHaveBeenCalledTimes(2);
+    expect(mockOpen).toHaveBeenCalledTimes(3);
   });
 
   it("lists the rollouts once for lookups that run at the same time, and anew for a later one", async () => {
@@ -1398,6 +1402,18 @@ describe("getSessionInfo", () => {
       expect((await agent.getSessionInfo(session))?.summary).toBe(`Codex session (${model})`);
     }
     expect(mockCreateReadStream).toHaveBeenCalledTimes(3);
+  });
+
+  it("reads a rollout anew when it can't tell whether it has changed", async () => {
+    const session = makeSession({ metadata: { codexThreadId: "thread-x" } });
+    const model = (name: string) => jsonl({ type: "turn_context", payload: { model: name } });
+    mockReaddir.mockResolvedValue(["rollout-thread-x.jsonl"]);
+    setupMockStream(model("first"));
+    expect((await agent.getSessionInfo(session))?.summary).toBe("Codex session (first)");
+
+    mockStat.mockRejectedValueOnce(new Error("EIO"));
+    setupMockStream(model("second"));
+    expect((await agent.getSessionInfo(session))?.summary).toBe("Codex session (second)");
   });
 
   it("reads an unchanged rollout again after a failed read", async () => {
