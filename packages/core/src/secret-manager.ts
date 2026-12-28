@@ -128,7 +128,7 @@ async function readServiceAccountKey(env: NodeJS.ProcessEnv): Promise<ServiceAcc
     const code = (err as NodeJS.ErrnoException).code ?? "unknown error";
     if (!named && code === "ENOENT") return undefined;
     const hint = named ? "; the variable must hold the path of a key file" : "";
-    // No `cause`: its message repeats the path.
+    // eslint-disable-next-line preserve-caught-error -- the cause's message repeats the path
     throw new Error(`Cannot read ${source} (${code})${hint}`);
   }
   const key = parseJsonObject(text);

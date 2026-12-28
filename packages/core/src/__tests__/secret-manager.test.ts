@@ -19,7 +19,7 @@ import {
 
 const { mockIsWindows } = vi.hoisted(() => ({ mockIsWindows: vi.fn(() => false) }));
 vi.mock("../platform.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../platform.js")>()),
+  ...(await importOriginal<object>()),
   isWindows: mockIsWindows,
 }));
 
