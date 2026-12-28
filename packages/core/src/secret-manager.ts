@@ -101,6 +101,20 @@ export async function fetchGceAccessToken(deps: SecretResolverDeps = {}): Promis
   return body.access_token;
 }
 
+export type GoogleAuthErrorCode = "credentials_unusable" | "key_refused" | "unavailable";
+
+/** Signing in to Google with a service-account key failed. */
+export class GoogleAuthError extends Error {
+  constructor(
+    readonly code: GoogleAuthErrorCode,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = "GoogleAuthError";
+  }
+}
+
 interface ServiceAccountKey {
   source: string;
   clientEmail: string;
@@ -128,14 +142,14 @@ async function readServiceAccountKey(env: NodeJS.ProcessEnv): Promise<ServiceAcc
     if (!named && code === "ENOENT") return undefined;
     const hint = named ? "; the variable must hold the path of a key file" : "";
     // eslint-disable-next-line preserve-caught-error -- the cause's message repeats the path
-    throw new Error(`Cannot read ${source} (${code})${hint}`);
+    throw new GoogleAuthError("credentials_unusable", `Cannot read ${source} (${code})${hint}`);
   }
   const key = parseJsonObject(text);
-  if (key === undefined) throw new Error(`Google credentials: ${source} is not valid JSON`);
+  if (key === undefined) throw new GoogleAuthError("credentials_unusable", `Google credentials: ${source} is not valid JSON`);
   const { type, client_email: clientEmail, private_key: privateKey, private_key_id: keyId } = key;
   if (type !== "service_account" || typeof clientEmail !== "string" || typeof privateKey !== "string") {
     if (!named && type !== "service_account") return undefined;
-    throw new Error(`Google credentials: ${source} holds no service-account key`);
+    throw new GoogleAuthError("credentials_unusable", `Google credentials: ${source} holds no service-account key`);
   }
   return { source, clientEmail, privateKey, ...(typeof keyId === "string" ? { keyId } : {}) };
 }
@@ -165,7 +179,11 @@ async function exchangeServiceAccountKey(key: ServiceAccountKey, deps: SecretRes
   try {
     signature = createSign("RSA-SHA256").update(unsigned).sign(key.privateKey, "base64url");
   } catch (err) {
-    throw new Error(`Google credentials: ${key.source} holds a private key that cannot sign`, { cause: err });
+    throw new GoogleAuthError(
+      "credentials_unusable",
+      `Google credentials: ${key.source} holds a private key that cannot sign`,
+      { cause: err },
+    );
   }
 
   let response: Response;
@@ -179,24 +197,29 @@ async function exchangeServiceAccountKey(key: ServiceAccountKey, deps: SecretRes
       signal: AbortSignal.timeout(SECRET_TIMEOUT_MS),
     });
   } catch (err) {
-    throw new Error("Google's token endpoint did not answer", { cause: err });
+    throw new GoogleAuthError("unavailable", "Google's token endpoint did not answer", { cause: err });
   }
   let body: Record<string, unknown> | undefined;
   try {
     body = parseJsonObject(await response.text());
   } catch (err) {
-    throw new Error(`Google's token endpoint broke off its HTTP ${response.status} answer`, { cause: err });
+    throw new GoogleAuthError(
+      "unavailable",
+      `Google's token endpoint broke off its HTTP ${response.status} answer`,
+      { cause: err },
+    );
   }
   if (!response.ok) {
-    throw new Error(
-      body?.["error"] === "invalid_grant"
-        ? "Google did not accept the service-account key: it was deleted or has expired, or this host's clock is wrong"
-        : `Google's token endpoint returned HTTP ${response.status}`,
-    );
+    throw body?.["error"] === "invalid_grant"
+      ? new GoogleAuthError(
+          "key_refused",
+          "Google did not accept the service-account key: it was deleted or has expired, or this host's clock is wrong",
+        )
+      : new GoogleAuthError("unavailable", `Google's token endpoint returned HTTP ${response.status}`);
   }
   const token = body?.["access_token"];
   if (typeof token !== "string" || token.length === 0) {
-    throw new Error("Google's token endpoint returned no access_token");
+    throw new GoogleAuthError("unavailable", "Google's token endpoint returned no access_token");
   }
   return token;
 }
@@ -297,7 +320,9 @@ export async function resolveIdentitySecrets(
     accessToken = await fetchGoogleAccessToken(deps);
   } catch (err) {
     const ids = pending.map((p) => p.id).join(", ");
-    throw new Error(`Cannot resolve tokenSecret for ${ids}: ${errorMessage(err)}`, { cause: err });
+    const message = `Cannot resolve tokenSecret for ${ids}: ${errorMessage(err)}`;
+    if (err instanceof GoogleAuthError) throw new GoogleAuthError(err.code, message, { cause: err });
+    throw new Error(message, { cause: err });
   }
   const fetched = await Promise.all(
     pending.map(async (p) => {

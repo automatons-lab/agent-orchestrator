@@ -8,6 +8,7 @@ import { validateConfig } from "../config.js";
 import { applyEngineIdentity, checkIdentities, resolveIdentity, roleIdentityEnvironment } from "../identities.js";
 import {
   GCP_SECRET_NAME_RE,
+  GoogleAuthError,
   accessGcpSecret,
   fetchGceAccessToken,
   identitiesUsingSecrets,
@@ -328,11 +329,11 @@ describe("service-account key", () => {
   );
 
   it.each([
-    ["missing", undefined, /Cannot read the file named by GOOGLE_APPLICATION_CREDENTIALS \(ENOENT\)/],
-    ["not JSON", `canary ${KEY}`, /GOOGLE_APPLICATION_CREDENTIALS is not valid JSON/],
-    ["not a key", JSON.stringify({ type: "authorized_user", refresh_token: "canary" }), /GOOGLE_APPLICATION_CREDENTIALS holds no service-account key/],
-    ["a broken key", JSON.stringify({ type: "service_account", client_email: "a@b", private_key: "canary" }), /GOOGLE_APPLICATION_CREDENTIALS holds a private key that cannot sign/],
-  ])("fails without quoting the file when the named one is %s", async (_case, content, message) => {
+    ["missing", undefined, "credentials_unusable", /Cannot read the file named by GOOGLE_APPLICATION_CREDENTIALS \(ENOENT\)/],
+    ["not JSON", `canary ${KEY}`, "credentials_unusable", /GOOGLE_APPLICATION_CREDENTIALS is not valid JSON/],
+    ["not a key", JSON.stringify({ type: "authorized_user", refresh_token: "canary" }), "credentials_unusable", /GOOGLE_APPLICATION_CREDENTIALS holds no service-account key/],
+    ["a broken key", JSON.stringify({ type: "service_account", client_email: "a@b", private_key: "canary" }), "credentials_unusable", /GOOGLE_APPLICATION_CREDENTIALS holds a private key that cannot sign/],
+  ])("fails without quoting the file when the named one is %s", async (_case, content, code, message) => {
     const path = join(home, "key.json");
     if (content !== undefined) writeFileSync(path, content);
     const env = { GOOGLE_APPLICATION_CREDENTIALS: path };
@@ -340,6 +341,7 @@ describe("service-account key", () => {
     const chain = await failure(env);
 
     expect(chain).toMatch(message);
+    expect(chain).toContain(`code ${code}\n`);
     expect(chain).not.toContain("canary");
     expect(chain).not.toContain("PRIVATE KEY");
   });
@@ -353,14 +355,15 @@ describe("service-account key", () => {
   });
 
   it.each([
-    [400, "invalid_grant", /Google did not accept the service-account key/],
-    [503, "canary", /Google's token endpoint returned HTTP 503/],
-  ])("answers HTTP %i %s in its own words", async (status, code, message) => {
+    [400, "invalid_grant", "key_refused", /Google did not accept the service-account key/],
+    [503, "canary", "unavailable", /Google's token endpoint returned HTTP 503/],
+  ])("answers HTTP %i %s in its own words", async (status, answer, code, message) => {
     wellKnownFile(KEY);
 
-    const chain = await failure({ HOME: home }, google([], status, code));
+    const chain = await failure({ HOME: home }, google([], status, answer));
 
     expect(chain).toMatch(message);
+    expect(chain).toContain(`code ${code}\n`);
     expect(chain).not.toContain("canary");
   });
 
@@ -373,10 +376,12 @@ describe("service-account key", () => {
       resolveIdentitySecrets(config(IDENTITIES), { fetch: answer, env: { HOME: home } });
 
     await expect(resolve(() => Promise.reject(new Error("canary")))).rejects.toMatchObject({
+      code: "unavailable",
       message: "Cannot resolve tokenSecret for neo, trinity: Google's token endpoint did not answer",
       cause: { cause: { message: "canary" } },
     });
     await expect(resolve(() => Promise.resolve(broken))).rejects.toMatchObject({
+      code: "unavailable",
       message: "Cannot resolve tokenSecret for neo, trinity: Google's token endpoint broke off its HTTP 503 answer",
       cause: { cause: { message: "canary" } },
     });
@@ -387,7 +392,7 @@ describe("service-account key", () => {
       () => expect.unreachable(),
       (err: unknown) => err,
     );
-    let chain = "";
+    let chain = error instanceof GoogleAuthError ? `code ${error.code}\n` : "";
     for (; error instanceof Error; error = error.cause) chain += `${error.message}\n${error.stack}\n`;
     return chain;
   }
