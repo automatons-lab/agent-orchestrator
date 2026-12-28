@@ -392,11 +392,11 @@ export function _resetBatchEnrichPRFailedEmittedForTesting(): void {
 export const MAX_BATCH_SIZE = 25;
 
 /**
- * Check if an HTTP response contains a 304 Not Modified status.
+ * Check if an HTTP response has a 304 Not Modified status line. The body follows it in the same output.
  * Handles HTTP/1.1, HTTP/2, and HTTP/2.0 status lines.
  */
 function is304(output: string): boolean {
-  return /HTTP\/[\d.]+ 304/i.test(output);
+  return /^HTTP\/[\d.]+ 304/im.test(output);
 }
 
 /**
@@ -512,8 +512,9 @@ async function checkCommitStatusETag(
   const cachedETag = etagCache.commitStatus.get(commitKey);
 
   // Use check-runs endpoint (not legacy /status) to match statusCheckRollup
-  // data source. per_page=1 keeps the response small — we only need the ETag.
-  const url = `repos/${owner}/${repo}/commits/${sha}/check-runs?per_page=1`;
+  // data source. The ETag covers only the requested page: with per_page=1 the
+  // end of any check but the first would go unseen.
+  const url = `repos/${owner}/${repo}/commits/${sha}/check-runs?per_page=100`;
   const args = ["api", "--method", "GET", url, "-i"]; // -i includes headers
 
   // Add If-None-Match header if we have a cached ETag
@@ -533,7 +534,8 @@ async function checkCommitStatusETag(
 
     // Extract new ETag from response headers
     const newETag = extractETag(output);
-    if (newETag) {
+    // With a second page the ETag proves nothing about the checks there, so every poll refreshes.
+    if (newETag && !/^link:.*rel="next"/im.test(output)) {
       setCommitStatusETag(owner, repo, sha, newETag);
     }
 
