@@ -14,6 +14,7 @@
 import { createSign } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isWindows } from "./platform.js";
 import type { OrchestratorConfig } from "./types.js";
 
 /** `projects/<project id or number>/secrets/<name>` with an optional `/versions/<version>`. */
@@ -86,8 +87,8 @@ export async function fetchGceAccessToken(deps: SecretResolverDeps = {}): Promis
   } catch (err) {
     throw new Error(
       `GCE metadata server unreachable at ${url} (${errorMessage(err)}); ` +
-        "tokenSecret needs a service-account key in GOOGLE_APPLICATION_CREDENTIALS or " +
-        "~/.config/gcloud/application_default_credentials.json, or a GCE VM with a service account",
+        "tokenSecret needs a service-account key file, named by GOOGLE_APPLICATION_CREDENTIALS or in " +
+        "gcloud's application_default_credentials.json, or a GCE VM with a service account",
       { cause: err },
     );
   }
@@ -102,35 +103,42 @@ export async function fetchGceAccessToken(deps: SecretResolverDeps = {}): Promis
 }
 
 interface ServiceAccountKey {
-  path: string;
+  source: string;
   clientEmail: string;
   privateKey: string;
   keyId?: string;
 }
 
-/** The key Google's clients would use, or undefined when there is none and the metadata server is next. */
+function wellKnownCredentialsPath(env: NodeJS.ProcessEnv): string | undefined {
+  const base = isWindows() ? env["APPDATA"] : env["HOME"] && join(env["HOME"], ".config");
+  return base ? join(base, "gcloud", "application_default_credentials.json") : undefined;
+}
+
 async function readServiceAccountKey(env: NodeJS.ProcessEnv): Promise<ServiceAccountKey | undefined> {
   const named = env["GOOGLE_APPLICATION_CREDENTIALS"];
-  const home = env["HOME"];
-  const path =
-    named || (home && join(home, ".config", "gcloud", "application_default_credentials.json"));
+  const path = named || wellKnownCredentialsPath(env);
   if (!path) return undefined;
+  // Errors never repeat the variable: someone will put the key itself there.
+  const source = named ? "the file named by GOOGLE_APPLICATION_CREDENTIALS" : path;
 
   let text: string;
   try {
     text = await readFile(path, "utf8");
   } catch (err) {
-    if (!named && (err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw new Error(`Cannot read the Google credentials ${path} (${errorMessage(err)})`, { cause: err });
+    const code = (err as NodeJS.ErrnoException).code ?? "unknown error";
+    if (!named && code === "ENOENT") return undefined;
+    const hint = named ? "; the variable must hold the path of a key file" : "";
+    // No `cause`: its message repeats the path.
+    throw new Error(`Cannot read ${source} (${code})${hint}`);
   }
   const key = parseJsonObject(text);
-  if (key === undefined) throw new Error(`The Google credentials file ${path} is not valid JSON`);
+  if (key === undefined) throw new Error(`Google credentials: ${source} is not valid JSON`);
   const { type, client_email: clientEmail, private_key: privateKey, private_key_id: keyId } = key;
   if (type !== "service_account" || typeof clientEmail !== "string" || typeof privateKey !== "string") {
     if (!named && type !== "service_account") return undefined;
-    throw new Error(`The Google credentials file ${path} holds no service-account key`);
+    throw new Error(`Google credentials: ${source} holds no service-account key`);
   }
-  return { path, clientEmail, privateKey, ...(typeof keyId === "string" ? { keyId } : {}) };
+  return { source, clientEmail, privateKey, ...(typeof keyId === "string" ? { keyId } : {}) };
 }
 
 /** Undefined instead of the parser's error, which quotes the text: a private key here. */
@@ -143,7 +151,6 @@ function parseJsonObject(text: string): Record<string, unknown> | undefined {
   }
 }
 
-/** Access token for a service-account key: a JWT it signs, exchanged at Google's token endpoint. */
 async function exchangeServiceAccountKey(key: ServiceAccountKey, deps: SecretResolverDeps): Promise<string> {
   const fetchImpl = deps.fetch ?? fetch;
   const now = Math.floor(Date.now() / 1000);
@@ -159,7 +166,7 @@ async function exchangeServiceAccountKey(key: ServiceAccountKey, deps: SecretRes
   try {
     signature = createSign("RSA-SHA256").update(unsigned).sign(key.privateKey, "base64url");
   } catch (err) {
-    throw new Error(`The Google credentials file ${key.path} holds a private key that cannot sign`, { cause: err });
+    throw new Error(`Google credentials: ${key.source} holds a private key that cannot sign`, { cause: err });
   }
 
   let response: Response;
@@ -177,9 +184,10 @@ async function exchangeServiceAccountKey(key: ServiceAccountKey, deps: SecretRes
   }
   const body = parseJsonObject(await response.text());
   if (!response.ok) {
-    const reason = body?.["error_description"] ?? body?.["error"];
     throw new Error(
-      `Google refused the service-account key: HTTP ${response.status}${typeof reason === "string" ? `: ${reason}` : ""}`,
+      body?.["error"] === "invalid_grant"
+        ? "Google did not accept the service-account key: it was deleted or has expired, or this host's clock is wrong"
+        : `Google's token endpoint returned HTTP ${response.status}`,
     );
   }
   const token = body?.["access_token"];

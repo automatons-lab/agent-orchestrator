@@ -3,7 +3,7 @@ import { createVerify, generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { validateConfig } from "../config.js";
 import { applyEngineIdentity, checkIdentities, resolveIdentity, roleIdentityEnvironment } from "../identities.js";
 import {
@@ -16,6 +16,12 @@ import {
   resolveIdentitySecrets,
   secretVersionName,
 } from "../secret-manager.js";
+
+const { mockIsWindows } = vi.hoisted(() => ({ mockIsWindows: vi.fn(() => false) }));
+vi.mock("../platform.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../platform.js")>()),
+  isWindows: mockIsWindows,
+}));
 
 const NEO_SECRET = "projects/636504915845/secrets/github-token-neo";
 const TRI_SECRET = "projects/636504915845/secrets/github-token-trinity/versions/7";
@@ -177,7 +183,7 @@ describe("resolveIdentitySecrets", () => {
       throw new Error("ECONNREFUSED");
     };
     await expect(resolveIdentitySecrets(config(IDENTITIES), { fetch, env })).rejects.toThrow(
-      /Cannot resolve tokenSecret for neo, trinity: GCE metadata server unreachable at http:\/\/metadata\.google\.internal\/.*ECONNREFUSED.*needs a service-account key .*or a GCE VM/,
+      /Cannot resolve tokenSecret for neo, trinity: GCE metadata server unreachable at http:\/\/metadata\.google\.internal\/.*ECONNREFUSED.*needs a service-account key file.*or a GCE VM/,
     );
   });
 
@@ -236,7 +242,7 @@ describe("identities with tokenSecret", () => {
     const cfg = config(IDENTITIES);
     expect(resolveIdentity(cfg, "neo", env)?.tokenSource).toBeUndefined();
     expect(applyEngineIdentity(cfg, env).reason).toBe(
-      `environment variable NEO_GITHUB_TOKEN is not set and Secret Manager secret ${NEO_SECRET} was not resolved (needs a service-account key or the GCE metadata server, or export the variable)`,
+      `environment variable NEO_GITHUB_TOKEN is not set and Secret Manager secret ${NEO_SECRET} was not resolved (needs a service-account key file or the GCE metadata server, or export the variable)`,
     );
     expect(() => roleIdentityEnvironment(cfg, cfg.projects["app"]!, "worker", env)).toThrow(
       /Identity "neo": environment variable NEO_GITHUB_TOKEN is not set and Secret Manager secret projects\/636504915845\/secrets\/github-token-neo was not resolved/,
@@ -263,6 +269,7 @@ describe("service-account key", () => {
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "ao-credentials-"));
+    mockIsWindows.mockReturnValue(false);
   });
   afterEach(() => rmSync(home, { recursive: true, force: true }));
 
@@ -272,14 +279,13 @@ describe("service-account key", () => {
     writeFileSync(path, content);
   }
 
-  /** Google's token endpoint in front of the fake metadata server and Secret Manager. */
-  function google(calls: string[], tokenStatus = 200) {
+  function google(calls: string[], tokenStatus = 200, errorCode = "") {
     const rest = fakeFetch({ [`${NEO_SECRET}/versions/latest`]: "ghp_neo", [TRI_SECRET]: "ghp_tri" }, calls);
     return async (url: string, init?: RequestInit): Promise<Response> => {
       if (url !== "https://oauth2.googleapis.com/token") return rest(url, init);
       calls.push(url);
       if (tokenStatus !== 200) {
-        return jsonResponse(tokenStatus, { error: "invalid_grant", error_description: "Invalid JWT Signature." });
+        return jsonResponse(tokenStatus, { error: errorCode, error_description: "canary" });
       }
       const form = new URLSearchParams(String(init?.body));
       expect(form.get("grant_type")).toBe("urn:ietf:params:oauth:grant-type:jwt-bearer");
@@ -314,6 +320,19 @@ describe("service-account key", () => {
     expect(calls.some((url) => url.includes("/computeMetadata/"))).toBe(false);
   });
 
+  it("finds the well-known file on Windows by APPDATA alone", async () => {
+    mockIsWindows.mockReturnValue(true);
+    mkdirSync(join(home, "gcloud"));
+    writeFileSync(join(home, "gcloud", "application_default_credentials.json"), KEY);
+    const env: NodeJS.ProcessEnv = { APPDATA: home };
+    const calls: string[] = [];
+
+    await resolveIdentitySecrets(config(IDENTITIES), { fetch: google(calls), env });
+
+    expect(env["NEO_GITHUB_TOKEN"]).toBe("ghp_neo");
+    expect(calls.some((url) => url.includes("/computeMetadata/"))).toBe(false);
+  });
+
   it.each([undefined, JSON.stringify({ type: "authorized_user", refresh_token: "r" })])(
     "asks the metadata server when the well-known file holds no key: %s",
     async (content) => {
@@ -329,32 +348,49 @@ describe("service-account key", () => {
   );
 
   it.each([
-    ["missing", undefined, /Cannot read .*key\.json.*ENOENT/],
-    ["not JSON", `canary ${KEY}`, /key\.json is not valid JSON/],
-    ["not a key", JSON.stringify({ type: "authorized_user", refresh_token: "canary" }), /key\.json holds no service-account key/],
-    ["a broken key", JSON.stringify({ type: "service_account", client_email: "a@b", private_key: "canary" }), /key\.json holds a private key that cannot sign/],
+    ["missing", undefined, /Cannot read the file named by GOOGLE_APPLICATION_CREDENTIALS \(ENOENT\)/],
+    ["not JSON", `canary ${KEY}`, /GOOGLE_APPLICATION_CREDENTIALS is not valid JSON/],
+    ["not a key", JSON.stringify({ type: "authorized_user", refresh_token: "canary" }), /GOOGLE_APPLICATION_CREDENTIALS holds no service-account key/],
+    ["a broken key", JSON.stringify({ type: "service_account", client_email: "a@b", private_key: "canary" }), /GOOGLE_APPLICATION_CREDENTIALS holds a private key that cannot sign/],
   ])("fails without quoting the file when the named one is %s", async (_case, content, message) => {
     const path = join(home, "key.json");
     if (content !== undefined) writeFileSync(path, content);
     const env = { GOOGLE_APPLICATION_CREDENTIALS: path };
 
-    const error: Error = await resolveIdentitySecrets(config(IDENTITIES), { fetch: google([]), env }).then(
-      () => expect.unreachable(),
-      (err: Error) => err,
-    );
+    const chain = await failure(env);
 
-    expect(error.message).toMatch(message);
-    let chain = "";
-    for (let e: unknown = error; e instanceof Error; e = e.cause) chain += `${e.message}\n${e.stack}\n`;
+    expect(chain).toMatch(message);
     expect(chain).not.toContain("canary");
     expect(chain).not.toContain("PRIVATE KEY");
   });
 
-  it("names Google's reason when the key is refused", async () => {
+  it.each([KEY, Buffer.from(KEY).toString("base64")])("never repeats a key put in place of the path", async (value) => {
+    const chain = await failure({ GOOGLE_APPLICATION_CREDENTIALS: value });
+
+    expect(chain).toMatch(/must hold the path of a key file/);
+    expect(chain).not.toContain(value.slice(0, 40));
+    expect(chain).not.toContain("PRIVATE KEY");
+  });
+
+  it.each([
+    [400, "invalid_grant", /Google did not accept the service-account key/],
+    [503, "canary", /Google's token endpoint returned HTTP 503/],
+  ])("answers HTTP %i %s in its own words", async (status, code, message) => {
     wellKnownFile(KEY);
 
-    await expect(
-      resolveIdentitySecrets(config(IDENTITIES), { fetch: google([], 400), env: { HOME: home } }),
-    ).rejects.toThrow(/Google refused the service-account key: HTTP 400: Invalid JWT Signature/);
+    const chain = await failure({ HOME: home }, google([], status, code));
+
+    expect(chain).toMatch(message);
+    expect(chain).not.toContain("canary");
   });
+
+  async function failure(env: NodeJS.ProcessEnv, fetch = google([])): Promise<string> {
+    let error: unknown = await resolveIdentitySecrets(config(IDENTITIES), { fetch, env }).then(
+      () => expect.unreachable(),
+      (err: unknown) => err,
+    );
+    let chain = "";
+    for (; error instanceof Error; error = error.cause) chain += `${error.message}\n${error.stack}\n`;
+    return chain;
+  }
 });
