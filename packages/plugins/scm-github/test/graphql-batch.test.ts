@@ -1160,6 +1160,37 @@ describe("shouldRefreshPREnrichment - ETag Guard Strategy", () => {
     });
   });
 
+  describe("Guard 2: a check other than the first one finishes", () => {
+    it("refreshes, since GitHub's ETag covers only the requested page", async () => {
+      const pr = {
+        owner: "owner",
+        repo: "repo",
+        number: 123,
+        url: "https://github.com/owner/repo/pull/123",
+        title: "Test PR",
+        branch: "feature",
+        baseBranch: "main",
+        isDraft: false,
+      };
+      const checks = ["completed", "in_progress"];
+      mockExecFileImpl.mockImplementation(async (_file, args) => {
+        const url = new URL(args.find((arg) => arg.startsWith("repos/")) ?? "", "https://api.github.com");
+        if (url.pathname.endsWith("/pulls")) return { stdout: "HTTP/2 304", stderr: "" };
+        const etag = `"${checks.slice(0, Number(url.searchParams.get("per_page"))).join("-")}"`;
+        const status = args.includes(`If-None-Match: ${etag}`) ? "304" : "200 OK";
+        return { stdout: `HTTP/2 ${status}\netag: ${etag}\n\n{}`, stderr: "" };
+      });
+      setPRMetadata("owner/repo#123", { headSha: "abc", ciStatus: "pending" });
+      await shouldRefreshPREnrichment([pr]);
+      expect((await shouldRefreshPREnrichment([pr])).shouldRefresh).toBe(false);
+
+      checks[1] = "completed";
+
+      expect((await shouldRefreshPREnrichment([pr])).shouldRefresh).toBe(true);
+      mockExecFileImpl.mockReset();
+    });
+  });
+
   describe("Multiple Repositories", () => {
     it("should check PR list ETag for each repository", async () => {
       const prs = [
