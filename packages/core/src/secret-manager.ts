@@ -6,11 +6,14 @@
  * that acts as an identity runs, `resolveIdentitySecrets` reads every secret
  * whose `tokenEnv` variable is unset and exports the value into the process
  * environment, so the rest of the code keeps reading tokens from `tokenEnv`
- * and child sessions keep receiving `GH_TOKEN` as before. Authentication uses
- * the GCE metadata server (the VM's service account); nothing is stored on
- * disk. Off GCE, export the variables by hand as before — a set variable
- * always wins over the secret.
+ * and child sessions keep receiving `GH_TOKEN` as before. Access to Google
+ * comes from a service-account key where Google's own clients look for one
+ * (`GOOGLE_APPLICATION_CREDENTIALS`, then gcloud's well-known file), else from
+ * the GCE metadata server. A set variable always wins over the secret.
  */
+import { createSign } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { OrchestratorConfig } from "./types.js";
 
 /** `projects/<project id or number>/secrets/<name>` with an optional `/versions/<version>`. */
@@ -20,6 +23,9 @@ export const GCP_SECRET_NAME_RE =
 export const GCE_METADATA_TOKEN_URL =
   "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
 const SECRET_MANAGER_BASE = "https://secretmanager.googleapis.com/v1";
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform";
+const KEY_TOKEN_LIFETIME_S = 600;
 const METADATA_TIMEOUT_MS = 5_000;
 const SECRET_TIMEOUT_MS = 15_000;
 
@@ -80,7 +86,8 @@ export async function fetchGceAccessToken(deps: SecretResolverDeps = {}): Promis
   } catch (err) {
     throw new Error(
       `GCE metadata server unreachable at ${url} (${errorMessage(err)}); ` +
-        "tokenSecret only resolves on a GCE VM with a service account",
+        "tokenSecret needs a service-account key in GOOGLE_APPLICATION_CREDENTIALS or " +
+        "~/.config/gcloud/application_default_credentials.json, or a GCE VM with a service account",
       { cause: err },
     );
   }
@@ -92,6 +99,99 @@ export async function fetchGceAccessToken(deps: SecretResolverDeps = {}): Promis
     throw new Error("GCE metadata server returned no access_token");
   }
   return body.access_token;
+}
+
+interface ServiceAccountKey {
+  path: string;
+  clientEmail: string;
+  privateKey: string;
+  keyId?: string;
+}
+
+/** The key Google's clients would use, or undefined when there is none and the metadata server is next. */
+async function readServiceAccountKey(env: NodeJS.ProcessEnv): Promise<ServiceAccountKey | undefined> {
+  const named = env["GOOGLE_APPLICATION_CREDENTIALS"];
+  const home = env["HOME"];
+  const path =
+    named || (home && join(home, ".config", "gcloud", "application_default_credentials.json"));
+  if (!path) return undefined;
+
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (err) {
+    if (!named && (err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error(`Cannot read the Google credentials ${path} (${errorMessage(err)})`, { cause: err });
+  }
+  const key = parseJsonObject(text);
+  if (key === undefined) throw new Error(`The Google credentials file ${path} is not valid JSON`);
+  const { type, client_email: clientEmail, private_key: privateKey, private_key_id: keyId } = key;
+  if (type !== "service_account" || typeof clientEmail !== "string" || typeof privateKey !== "string") {
+    if (!named && type !== "service_account") return undefined;
+    throw new Error(`The Google credentials file ${path} holds no service-account key`);
+  }
+  return { path, clientEmail, privateKey, ...(typeof keyId === "string" ? { keyId } : {}) };
+}
+
+/** Undefined instead of the parser's error, which quotes the text: a private key here. */
+function parseJsonObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Access token for a service-account key: a JWT it signs, exchanged at Google's token endpoint. */
+async function exchangeServiceAccountKey(key: ServiceAccountKey, deps: SecretResolverDeps): Promise<string> {
+  const fetchImpl = deps.fetch ?? fetch;
+  const now = Math.floor(Date.now() / 1000);
+  const encode = (part: object): string => Buffer.from(JSON.stringify(part)).toString("base64url");
+  const unsigned = `${encode({ alg: "RS256", typ: "JWT", ...(key.keyId ? { kid: key.keyId } : {}) })}.${encode({
+    iss: key.clientEmail,
+    scope: CLOUD_PLATFORM_SCOPE,
+    aud: GOOGLE_TOKEN_URL,
+    iat: now,
+    exp: now + KEY_TOKEN_LIFETIME_S,
+  })}`;
+  let signature: string;
+  try {
+    signature = createSign("RSA-SHA256").update(unsigned).sign(key.privateKey, "base64url");
+  } catch (err) {
+    throw new Error(`The Google credentials file ${key.path} holds a private key that cannot sign`, { cause: err });
+  }
+
+  let response: Response;
+  try {
+    response = await fetchImpl(GOOGLE_TOKEN_URL, {
+      method: "POST",
+      body: new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        assertion: `${unsigned}.${signature}`,
+      }),
+      signal: AbortSignal.timeout(SECRET_TIMEOUT_MS),
+    });
+  } catch (err) {
+    throw new Error(`Google's token endpoint is unreachable (${errorMessage(err)})`, { cause: err });
+  }
+  const body = parseJsonObject(await response.text());
+  if (!response.ok) {
+    const reason = body?.["error_description"] ?? body?.["error"];
+    throw new Error(
+      `Google refused the service-account key: HTTP ${response.status}${typeof reason === "string" ? `: ${reason}` : ""}`,
+    );
+  }
+  const token = body?.["access_token"];
+  if (typeof token !== "string" || token.length === 0) {
+    throw new Error("Google's token endpoint returned no access_token");
+  }
+  return token;
+}
+
+async function fetchGoogleAccessToken(deps: SecretResolverDeps): Promise<string> {
+  const key = await readServiceAccountKey(deps.env ?? process.env);
+  return key ? exchangeServiceAccountKey(key, deps) : fetchGceAccessToken(deps);
 }
 
 /** Full version resource name; bare secrets read `latest`. */
@@ -154,7 +254,7 @@ function errorMessage(err: unknown): string {
  * Fill `tokenEnv` for every identity that declares `tokenSecret` and whose
  * variable is unset. A set variable is never overwritten (an explicit export
  * or the systemd EnvironmentFile wins) and values are never logged. One
- * metadata call serves all secrets; the first failure throws with the
+ * access token serves all secrets; the first failure throws with the
  * identity id and secret name so `ao start` / `ao spawn` fail loudly.
  */
 export async function resolveIdentitySecrets(
@@ -182,7 +282,7 @@ export async function resolveIdentitySecrets(
 
   let accessToken: string;
   try {
-    accessToken = await fetchGceAccessToken(deps);
+    accessToken = await fetchGoogleAccessToken(deps);
   } catch (err) {
     const ids = pending.map((p) => p.id).join(", ");
     throw new Error(`Cannot resolve tokenSecret for ${ids}: ${errorMessage(err)}`, { cause: err });

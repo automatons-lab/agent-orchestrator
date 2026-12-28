@@ -88,7 +88,7 @@ export function missingTokenProblem(
   return identity.tokenSecret === undefined
     ? base
     : `${base} and Secret Manager secret ${identity.tokenSecret} was not resolved ` +
-        "(needs the GCE metadata server, or export the variable)";
+        "(needs a service-account key or the GCE metadata server, or export the variable)";
 }
 
 /** Suffix for messages that name where a present token came from. */
