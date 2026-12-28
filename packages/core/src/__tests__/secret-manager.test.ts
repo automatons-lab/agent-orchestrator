@@ -364,6 +364,24 @@ describe("service-account key", () => {
     expect(chain).not.toContain("canary");
   });
 
+  it("keeps a broken connection's words in the cause and the status in the message", async () => {
+    wellKnownFile(KEY);
+    const broken = Object.assign(new Response(null, { status: 503 }), {
+      text: () => Promise.reject(new Error("canary")),
+    });
+    const resolve = (answer: () => Promise<Response>) =>
+      resolveIdentitySecrets(config(IDENTITIES), { fetch: answer, env: { HOME: home } });
+
+    await expect(resolve(() => Promise.reject(new Error("canary")))).rejects.toMatchObject({
+      message: "Cannot resolve tokenSecret for neo, trinity: Google's token endpoint did not answer",
+      cause: { cause: { message: "canary" } },
+    });
+    await expect(resolve(() => Promise.resolve(broken))).rejects.toMatchObject({
+      message: "Cannot resolve tokenSecret for neo, trinity: Google's token endpoint broke off its HTTP 503 answer",
+      cause: { cause: { message: "canary" } },
+    });
+  });
+
   async function failure(env: NodeJS.ProcessEnv, fetch = google([])): Promise<string> {
     let error: unknown = await resolveIdentitySecrets(config(IDENTITIES), { fetch, env }).then(
       () => expect.unreachable(),

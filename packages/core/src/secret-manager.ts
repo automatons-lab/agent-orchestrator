@@ -179,9 +179,14 @@ async function exchangeServiceAccountKey(key: ServiceAccountKey, deps: SecretRes
       signal: AbortSignal.timeout(SECRET_TIMEOUT_MS),
     });
   } catch (err) {
-    throw new Error(`Google's token endpoint is unreachable (${errorMessage(err)})`, { cause: err });
+    throw new Error("Google's token endpoint did not answer", { cause: err });
   }
-  const body = parseJsonObject(await response.text());
+  let body: Record<string, unknown> | undefined;
+  try {
+    body = parseJsonObject(await response.text());
+  } catch (err) {
+    throw new Error(`Google's token endpoint broke off its HTTP ${response.status} answer`, { cause: err });
+  }
   if (!response.ok) {
     throw new Error(
       body?.["error"] === "invalid_grant"
