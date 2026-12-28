@@ -534,7 +534,8 @@ async function checkCommitStatusETag(
 
     // Extract new ETag from response headers
     const newETag = extractETag(output);
-    if (newETag) {
+    // With a second page the ETag proves nothing about the checks there, so every poll refreshes.
+    if (newETag && !/^link:.*rel="next"/im.test(output)) {
       setCommitStatusETag(owner, repo, sha, newETag);
     }
 

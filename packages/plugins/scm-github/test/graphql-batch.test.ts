@@ -1161,7 +1161,7 @@ describe("shouldRefreshPREnrichment - ETag Guard Strategy", () => {
   });
 
   describe("Guard 2: a check other than the first one finishes", () => {
-    it("refreshes, since GitHub's ETag covers only the requested page", async () => {
+    it.each([2, 101])("refreshes when the last of %i ends, though an ETag covers one page", async (count) => {
       const pr = {
         owner: "owner",
         repo: "repo",
@@ -1172,19 +1172,21 @@ describe("shouldRefreshPREnrichment - ETag Guard Strategy", () => {
         baseBranch: "main",
         isDraft: false,
       };
-      const checks = ["completed", "in_progress"];
+      const checks = Array.from({ length: count }, (_, i) => (i < count - 1 ? "completed" : "in_progress"));
       mockExecFileImpl.mockImplementation(async (_file, args) => {
         const url = new URL(args.find((arg) => arg.startsWith("repos/")) ?? "", "https://api.github.com");
         if (url.pathname.endsWith("/pulls")) return { stdout: "HTTP/2 304", stderr: "" };
-        const etag = `"${checks.slice(0, Number(url.searchParams.get("per_page"))).join("-")}"`;
+        const page = Number(url.searchParams.get("per_page"));
+        const etag = `"${checks.slice(0, page).join("-")}"`;
+        const link = checks.length > page ? `\nlink: <${url.href}&page=2>; rel="next"` : "";
         const status = args.includes(`If-None-Match: ${etag}`) ? "304" : "200 OK";
-        return { stdout: `HTTP/2 ${status}\netag: ${etag}\n\n{}`, stderr: "" };
+        return { stdout: `HTTP/2 ${status}\netag: ${etag}${link}\n\n{}`, stderr: "" };
       });
       setPRMetadata("owner/repo#123", { headSha: "abc", ciStatus: "pending" });
       await shouldRefreshPREnrichment([pr]);
-      expect((await shouldRefreshPREnrichment([pr])).shouldRefresh).toBe(false);
+      if (count === 2) expect((await shouldRefreshPREnrichment([pr])).shouldRefresh).toBe(false);
 
-      checks[1] = "completed";
+      checks[count - 1] = "completed";
 
       expect((await shouldRefreshPREnrichment([pr])).shouldRefresh).toBe(true);
       mockExecFileImpl.mockReset();
