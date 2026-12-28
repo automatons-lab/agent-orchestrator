@@ -14,7 +14,6 @@
 import { createSign } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { isWindows } from "./platform.js";
 import type { OrchestratorConfig } from "./types.js";
 
 /** `projects/<project id or number>/secrets/<name>` with an optional `/versions/<version>`. */
@@ -110,8 +109,8 @@ interface ServiceAccountKey {
 }
 
 function wellKnownCredentialsPath(env: NodeJS.ProcessEnv): string | undefined {
-  const base = isWindows() ? env["APPDATA"] : env["HOME"] && join(env["HOME"], ".config");
-  return base ? join(base, "gcloud", "application_default_credentials.json") : undefined;
+  const home = env["HOME"];
+  return home ? join(home, ".config", "gcloud", "application_default_credentials.json") : undefined;
 }
 
 async function readServiceAccountKey(env: NodeJS.ProcessEnv): Promise<ServiceAccountKey | undefined> {

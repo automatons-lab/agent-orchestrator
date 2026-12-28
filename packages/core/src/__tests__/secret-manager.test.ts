@@ -3,7 +3,7 @@ import { createVerify, generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { validateConfig } from "../config.js";
 import { applyEngineIdentity, checkIdentities, resolveIdentity, roleIdentityEnvironment } from "../identities.js";
 import {
@@ -16,12 +16,6 @@ import {
   resolveIdentitySecrets,
   secretVersionName,
 } from "../secret-manager.js";
-
-const { mockIsWindows } = vi.hoisted(() => ({ mockIsWindows: vi.fn(() => false) }));
-vi.mock("../platform.js", async (importOriginal) => ({
-  ...(await importOriginal<object>()),
-  isWindows: mockIsWindows,
-}));
 
 const NEO_SECRET = "projects/636504915845/secrets/github-token-neo";
 const TRI_SECRET = "projects/636504915845/secrets/github-token-trinity/versions/7";
@@ -269,7 +263,6 @@ describe("service-account key", () => {
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "ao-credentials-"));
-    mockIsWindows.mockReturnValue(false);
   });
   afterEach(() => rmSync(home, { recursive: true, force: true }));
 
@@ -312,19 +305,6 @@ describe("service-account key", () => {
       env["GOOGLE_APPLICATION_CREDENTIALS"] = join(home, "key.json");
       writeFileSync(join(home, "key.json"), KEY);
     }
-    const calls: string[] = [];
-
-    await resolveIdentitySecrets(config(IDENTITIES), { fetch: google(calls), env });
-
-    expect(env["NEO_GITHUB_TOKEN"]).toBe("ghp_neo");
-    expect(calls.some((url) => url.includes("/computeMetadata/"))).toBe(false);
-  });
-
-  it("finds the well-known file on Windows by APPDATA alone", async () => {
-    mockIsWindows.mockReturnValue(true);
-    mkdirSync(join(home, "gcloud"));
-    writeFileSync(join(home, "gcloud", "application_default_credentials.json"), KEY);
-    const env: NodeJS.ProcessEnv = { APPDATA: home };
     const calls: string[] = [];
 
     await resolveIdentitySecrets(config(IDENTITIES), { fetch: google(calls), env });
