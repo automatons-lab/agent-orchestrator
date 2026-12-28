@@ -30,6 +30,7 @@ Include:
 **Prerequisites**: Node.js 20+, pnpm 9.15+, Git 2.25+, gh CLI
 
 - **Unix (macOS/Linux)**: also install `tmux` — it is the default runtime.
+- **Windows**: tmux is **not** required. The default runtime on Windows is `process` (ConPTY via `node-pty`), and PowerShell is the default shell. See [docs/CROSS_PLATFORM.md](docs/CROSS_PLATFORM.md) for what's different on Windows when contributing.
 
 ```bash
 git clone https://github.com/ComposioHQ/agent-orchestrator.git
@@ -72,7 +73,7 @@ ao update
 ## Repository automation
 
 GitHub Actions checks pull requests and `main` with lint, type checking,
-tests, integration and onboarding tests, coverage reporting,
+Linux/Windows tests, integration and onboarding tests, coverage reporting,
 secret scanning, and dependency auditing.
 
 This repository does not run the upstream stable-release, nightly-canary,

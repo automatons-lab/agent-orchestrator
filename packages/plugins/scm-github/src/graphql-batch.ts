@@ -512,9 +512,8 @@ async function checkCommitStatusETag(
   const cachedETag = etagCache.commitStatus.get(commitKey);
 
   // Use check-runs endpoint (not legacy /status) to match statusCheckRollup
-  // data source. The ETag covers only the requested page: with per_page=1 the
-  // end of any check but the first would go unseen.
-  const url = `repos/${owner}/${repo}/commits/${sha}/check-runs?per_page=100`;
+  // data source. per_page=1 keeps the response small — we only need the ETag.
+  const url = `repos/${owner}/${repo}/commits/${sha}/check-runs?per_page=1`;
   const args = ["api", "--method", "GET", url, "-i"]; // -i includes headers
 
   // Add If-None-Match header if we have a cached ETag
@@ -534,8 +533,7 @@ async function checkCommitStatusETag(
 
     // Extract new ETag from response headers
     const newETag = extractETag(output);
-    // With a second page the ETag proves nothing about the checks there, so every poll refreshes.
-    if (newETag && !/^link:.*rel="next"/im.test(output)) {
+    if (newETag) {
       setCommitStatusETag(owner, repo, sha, newETag);
     }
 

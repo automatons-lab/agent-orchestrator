@@ -48,8 +48,12 @@ jobs:
       - run: pnpm --filter @aoagents/ao-web build
 
   test:
-    name: Test
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: pnpm/action-setup@7088e561eb65bb68695d245aa206f005ef30921d
@@ -59,13 +63,24 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r --filter "!@aoagents/ao-web" build
+      # Verify node-pty's Windows prebuild loads cleanly before any test that
+      # depends on it. A broken prebuild fails this step in seconds with a
+      # clear "node-pty" stack rather than a buried integration-test failure.
+      - name: Verify node-pty prebuild (Windows)
+        if: runner.os == 'Windows'
+        working-directory: packages/plugins/runtime-process
+        run: node -e "const p=require('node-pty');const t=p.spawn('cmd.exe',['/c','exit'],{cols:80,rows:24});t.onExit(({exitCode})=>process.exit(exitCode));setTimeout(()=>process.exit(2),5000)"
       - run: pnpm test
       # The OpenClaw extension is outside the pnpm workspace.
       - run: pnpm --filter @aoagents/ao-core exec tsx --test ../../openclaw-plugin/index.test.ts
 
   test-web:
-    name: Test Web
-    runs-on: ubuntu-latest
+    name: Test Web (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: pnpm/action-setup@7088e561eb65bb68695d245aa206f005ef30921d
@@ -73,11 +88,18 @@ jobs:
         with:
           node-version: 20
           cache: pnpm
-      # The direct-terminal-ws integration tests need tmux.
+      # tmux is the Linux/macOS terminal runtime backing direct-terminal-ws
+      # integration tests. Windows uses runtime-process + named pipes (covered
+      # by mux-websocket-windows.test.ts) — those tmux tests self-skip.
       - name: Install tmux
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y tmux
       - name: Start tmux server
+        if: runner.os == 'Linux'
         run: tmux start-server
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r --filter "!@aoagents/ao-web" build
+      # Full web suite — components, hooks, libs, app routes, and server tests.
+      # Previously this job was scoped to server/__tests__/ only; broadening it
+      # closes a long-standing coverage gap on both Linux and Windows.
       - run: pnpm --filter @aoagents/ao-web test
