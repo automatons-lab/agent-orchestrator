@@ -264,32 +264,6 @@ The mandatory `getActivityFallbackState` step (see CLAUDE.md "Activity detection
 
 ---
 
-## Testing for cross-platform behaviour
-
-CI runs on Linux, macOS, and Windows. To make platform-specific code reviewable in a single host environment and to catch regressions even when one runner is unavailable:
-
-- Any new function in `platform.ts` (or platform-branching elsewhere) must have **both** an `it.skipIf(process.platform !== "win32")` test and a POSIX test. See `packages/cli/__tests__/lib/path-equality.test.ts` for the pattern (it mocks `process.platform` via `Object.defineProperty` to exercise both branches on a single CI host).
-- For process-kill / EPERM-handling code, add a unit test that simulates `process.kill` throwing `{ code: "EPERM" }` and asserts force-kill is still attempted. The `runtime-process` test suite has examples (look for "win32 destroy when graceful shutdown times out").
-- Plugin tests that hit a tmux runtime must `skipIf(isWindows())`. Plugin tests that hit `runtime-process` should run on all platforms.
-- For path code, test mixed-case inputs and inputs with spaces.
-
-Pattern for mocking platform on Linux CI:
-
-```ts
-let originalPlatform: PropertyDescriptor | undefined;
-beforeEach(() => {
-  originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
-});
-afterEach(() => {
-  if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
-});
-function setPlatform(p: NodeJS.Platform) {
-  Object.defineProperty(process, "platform", { value: p, configurable: true });
-}
-```
-
----
-
 ## Quick reference: "where do I import X from?"
 
 ```ts
