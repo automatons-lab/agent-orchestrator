@@ -1,48 +1,10 @@
 # Cross-Platform Compatibility
 
-> **Read this before merging any change that touches process spawning, path handling, shell commands, network binding, file I/O, runtime/agent/workspace plugins, or anything that does platform-specific work.**
->
-> AO ships on macOS, Linux, **and Windows**. All three are first-class — every change must keep all three working.
-
----
-
-## The Golden Rule
-
-> **Never write `process.platform === "win32"` in new code. Use `isWindows()` from `@aoagents/ao-core`. If you need branching the helper doesn't cover, add it to `packages/core/src/platform.ts` (or one of the targeted helpers in [the inventory](#helper-inventory)) — never inline at the call site.**
-
-This isn't stylistic. The branching in `platform.ts` is centrally tested with `Object.defineProperty(process, "platform", …)` so both Windows and POSIX paths are exercised on every CI runner. Inline `process.platform` checks are invisible to that test pattern, drift out of sync, and produce the bugs that took weeks to track down on the way to shipping the Windows port.
-
-If you find yourself typing `process.platform`:
-
-1. Stop. Look at the [helper inventory below](#helper-inventory) — almost certainly the helper you need already exists.
-2. If it doesn't, ask: "Could a future feature also need this branch?" Almost always yes. Add a function to `platform.ts` (or the closest existing helper module) and test both branches.
-3. Only if the branch is genuinely a one-off (e.g. a single test guarding a Linux-only assertion) is an inline check acceptable, and even then prefer `isWindows()` for readability.
-
----
-
-## When to read this file
-
-If your change does **any** of the following, you must read the relevant section below:
-
-| If you're touching… | …read |
-|---------------------|-------|
-| `process.spawn`, `child_process`, runtime plugins | [The two runtimes](#the-two-runtimes), [Process management](#process-management-gotchas) |
-| `process.kill`, signals, process-tree teardown | [Process management](#process-management-gotchas) |
-| Anything with file paths (compare, join, walk) | [Paths](#paths) |
-| Shell commands (`exec`, command strings) | [Shell](#shell) |
-| `server.listen`, sockets, `localhost` | [Networking](#networking) |
-| tmux / lsof / pkill / which / coreutils shell-outs | [POSIX-only tools](#posix-only-tools) |
-| Adding a new `if (process.platform === "win32")` | [The Golden Rule](#the-golden-rule), [Helper inventory](#helper-inventory) |
-| Agent plugins (PATH wrappers, hooks, launch commands) | [Agent plugin helpers](#agent-plugin-helpers) |
-| Activity detection / JSONL processing | [Activity-state helpers](#activity-state-helpers) |
-| Tests for any of the above | [Testing for cross-platform behaviour](#testing-for-cross-platform-behaviour) |
-| Anything else? | At minimum, the [pre-merge checklist](#pre-merge-checklist) |
-
----
+> AO is run and tested on Linux alone. This page describes the Windows code that is still in the repository. Its instructions date from when Windows was supported: they explain that code, and a new change follows them only where they hold on Linux too.
 
 ## Helper inventory
 
-Every helper you need to write Windows-safe code. **Memorise the imports — these are the building blocks.**
+The helpers behind the Windows code.
 
 ### Platform check + defaults — `packages/core/src/platform.ts`
 
@@ -228,7 +190,7 @@ import { forwardSignalsToChild } from "../lib/shell.js";
 | macOS / Linux | `tmux` | Real tmux server, POSIX signals, Unix sockets |
 | Windows | `process` | `node-pty` + ConPTY, named pipes (`\\.\pipe\ao-pty-…`), pty-host helper process |
 
-Pick the runtime via `getDefaultRuntime()`, never hardcode. Plugin code that runs across runtimes must handle both — for Windows that means no `tmux` shell-outs, no SIGTERM/SIGKILL group kills, no POSIX-only tools.
+Pick the runtime via `getDefaultRuntime()`, never hardcode.
 
 For the architectural detail of how the Windows pty-host, named-pipe protocol, and mux WS Windows branch fit together, see the **"Windows Runtime Architecture"** section at the bottom of [`docs/ARCHITECTURE.md`](ARCHITECTURE.md).
 
@@ -266,7 +228,7 @@ For the architectural detail of how the Windows pty-host, named-pipe protocol, a
 ## Networking
 
 - **Bind to `127.0.0.1` explicitly, not `localhost`**, when starting local servers. On Windows `localhost` resolves to `::1` first; if the server only listens on IPv4 the client stalls ~21 s before the kernel falls back. The same problem reverses if you bind IPv6-only.
-- **Named pipes** are the Windows IPC primitive (`\\.\pipe\…`); the relay code already handles them in `mux-websocket.ts` via `handleWindowsPipeMessage`. Don't introduce Unix-socket assumptions in new code paths.
+- **Named pipes** are the Windows IPC primitive (`\\.\pipe\…`); the relay code already handles them in `mux-websocket.ts` via `handleWindowsPipeMessage`.
 - **Firewall prompts**: any `0.0.0.0` bind on Windows can pop a Windows Defender Firewall prompt the first time it runs. Stick to loopback unless there's a real reason.
 - **Pipe path injection**: a pipe path is constructed from a session ID; always validate that ID with `validateSessionId()` before passing to `getPipePath()` or interpolating into any system call.
 
@@ -279,11 +241,9 @@ Examples already in `platform.ts`:
 - `killProcessTree` uses `taskkill /T /F` vs POSIX signal-based kill
 - `getShell` resolves PowerShell on Windows vs `/bin/sh` on POSIX
 
-If you find yourself reaching for a POSIX-only binary in new code, **add the Windows alternative to `platform.ts`** rather than gating the feature.
-
 ## Agent plugin specifics (Windows)
 
-When writing or modifying an agent plugin (`packages/plugins/agent-*`), these are the patterns to follow:
+The agent plugins (`packages/plugins/agent-*`) follow these patterns:
 
 - **Use `setupPathWrapperWorkspace`** for PATH-wrapper interception (gh / git). It auto-handles bash vs `.cmd`+`.cjs` wrappers per platform.
 - **`isProcessRunning`** must short-circuit on Windows when it would have used tmux or `ps -eo`: `if (isWindows()) return false` (or implement a real Windows check via tasklist / signal-0 with EPERM handling — never assume tmux exists).
@@ -299,51 +259,6 @@ When writing or modifying an agent plugin (`packages/plugins/agent-*`), these ar
 The activity-detection contract in CLAUDE.md is platform-agnostic — same JSONL on all platforms — but the inputs (terminal output) come from different runtimes. Use `recordTerminalActivity` from core (which delegates to `classifyTerminalActivity` → `appendActivityEntry`) so you don't have to think about platform.
 
 The mandatory `getActivityFallbackState` step (see CLAUDE.md "Activity detection architecture") is what keeps the dashboard alive when a native agent API is unavailable — which on Windows happens more often than on Unix because more things shell-out and fail silently. Skipping it has historically broken stuck-detection on Windows.
-
----
-
-## Testing for cross-platform behaviour
-
-CI runs on Linux, macOS, and Windows. To make platform-specific code reviewable in a single host environment and to catch regressions even when one runner is unavailable:
-
-- Any new function in `platform.ts` (or platform-branching elsewhere) must have **both** an `it.skipIf(process.platform !== "win32")` test and a POSIX test. See `packages/cli/__tests__/lib/path-equality.test.ts` for the pattern (it mocks `process.platform` via `Object.defineProperty` to exercise both branches on a single CI host).
-- For process-kill / EPERM-handling code, add a unit test that simulates `process.kill` throwing `{ code: "EPERM" }` and asserts force-kill is still attempted. The `runtime-process` test suite has examples (look for "win32 destroy when graceful shutdown times out").
-- Plugin tests that hit a tmux runtime must `skipIf(isWindows())`. Plugin tests that hit `runtime-process` should run on all platforms.
-- For path code, test mixed-case inputs and inputs with spaces.
-
-Pattern for mocking platform on Linux CI:
-
-```ts
-let originalPlatform: PropertyDescriptor | undefined;
-beforeEach(() => {
-  originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
-});
-afterEach(() => {
-  if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
-});
-function setPlatform(p: NodeJS.Platform) {
-  Object.defineProperty(process, "platform", { value: p, configurable: true });
-}
-```
-
----
-
-## Pre-merge checklist
-
-Before saying "done" on any feature, verify each of these (or mark N/A with reasoning):
-
-1. **No raw `process.platform` checks** — used `isWindows()` from `@aoagents/ao-core`?
-2. **Process spawning** — used `runtime-process` (Windows) or `runtime-tmux` (POSIX) abstractions? Shell-out used `shellEscape` + `getShell` or `execFile`? `windowsHide: true` and `shell: isWindows()` for `.cmd`/`.bat` resolution?
-3. **Process killing** — distinguished `EPERM` from `ESRCH`? No negative PIDs? Used `killProcessTree`? Guarded `pid > 0`? Cooperative kill before force-kill on Windows?
-4. **Paths** — used `pathsEqual` for comparison? `path.join` for construction? No `===`, no hardcoded `/` or `\`?
-5. **Shell** — no bash-isms (`&&` chains, `$(cat)`, `$VAR`, `/dev/null`)? `& ` prefix for quoted-path PowerShell calls? Routed through `getShell()` or used `execFile`?
-6. **Networking** — explicit `127.0.0.1` instead of `localhost`? Validated session IDs before constructing pipe paths?
-7. **Runtimes** — both `runtime-tmux` and `runtime-process` paths covered? `isProcessRunning` works for tmux TTY *and* PID signal-0 *with EPERM handling*?
-8. **Agent plugins** — `setupPathWrapperWorkspace` instead of bash hooks? `getActivityFallbackState` fallback in `getActivityState`?
-9. **New platform branching** — went into `platform.ts` (or another shared helper), not inline at call sites?
-10. **Tests** — both Windows and POSIX branches covered (mock `process.platform` if you can't run on both)?
-
-If you can't say "yes" or "N/A" to all ten, your change probably breaks Windows.
 
 ---
 
@@ -385,5 +300,3 @@ import { stopStaleWindowsPtyHosts }
 // CLI-only signal forwarding (POSIX only — guard with !isWindows())
 import { forwardSignalsToChild } from "../lib/shell.js";
 ```
-
-If a helper you need isn't in this list, that's a strong signal you should add it to `platform.ts` (or the closest existing module) rather than write platform-branching at the call site.

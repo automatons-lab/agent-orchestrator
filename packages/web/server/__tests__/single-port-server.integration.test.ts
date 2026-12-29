@@ -9,7 +9,7 @@
  *   4. shutdown() closes promptly even with a live connection open.
  *
  * The proxy is pointed at lightweight fake upstreams, so no tmux / Next.js is
- * needed — these run everywhere, including CI on Windows.
+ * needed.
  */
 
 import { describe, it, expect, afterEach } from "vitest";
