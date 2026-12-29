@@ -263,8 +263,6 @@ Use the helpers instead of raw calls, all from `@aoagents/ao-core` unless noted:
 | Activity-state contract helpers | `checkActivityLogState`, `getActivityFallbackState`, `classifyTerminalActivity`, `recordTerminalActivity`, `appendActivityEntry` |
 | Validate user-supplied session ID before pipe/shell use | `validateSessionId()` from `@/server/tmux-utils` |
 
-`AO_SHELL` overrides `getShell()`.
-
 ## Conventions
 
 ### Code Style
