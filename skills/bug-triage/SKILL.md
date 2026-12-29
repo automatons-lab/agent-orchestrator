@@ -85,23 +85,7 @@ Example: [#1391](https://github.com/ComposioHQ/agent-orchestrator/issues/1391) t
 
 **Research upstream dependencies** (xterm, node-pty, React, etc.) — check installed vs latest version, search their GitHub issues, check changelogs. Root cause is often upstream.
 
-### 3b. Cross-platform check
-
-AO runs on **Windows, macOS, Linux** as first-class targets. If env info indicates Windows (or is unknown), check for these patterns:
-
-- **Path separators** — hardcoded `/` or `\` breaks cross-platform
-- **Shell syntax** — PowerShell lacks `&&`, `$VAR`, `$(cat ...)`, `/dev/null`, here-docs
-- **`process.platform === "win32"` inline** — must use `isWindows()` from `@aoagents/ao-core`
-- **`process.kill(-pid)`** — POSIX-only; use `killProcessTree()`
-- **Named pipes vs Unix sockets** — Windows uses `\\.\pipe\ao-pty-<id>`
-- **`localhost`** — Windows resolves to `::1` first, causing ~21s stalls on IPv4-only servers
-- **NTFS case-insensitivity** — use `pathsEqual()`, not `===`
-- **ConPTY orphans** — can trigger WER dialogs if pty-host not shut down cooperatively
-- **`.cmd` shim resolution** — needs `shell: true` for `PATHEXT` lookup
-
-Key files: `packages/core/src/platform.ts`, `docs/CROSS_PLATFORM.md`, `packages/plugins/runtime-process/`, `packages/cli/src/lib/path-equality.ts`
-
-### 3c. Stop-and-ask triggers
+### 3b. Stop-and-ask triggers
 
 Stop and ask for more info if:
 - **3 failed hypotheses** — traced 3 code paths, none explain it
